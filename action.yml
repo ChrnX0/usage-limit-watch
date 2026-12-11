@@ -1,0 +1,146 @@
+name: Usage Limit Watch
+description: Watch your Claude plan usage (weekly or 5-hour window) through Claude Code and act once when it crosses a threshold.
+author: ChrnX0
+branding:
+  icon: activity
+  color: orange
+
+inputs:
+  claude-code-oauth-token:
+    description: Your own token from `claude setup-token`. Store it as a repository secret.
+    required: true
+  threshold:
+    description: Percent of the window that triggers the action (0-100).
+    default: '90'
+  window:
+    description: Which limit to watch, as Claude Code names it (seven_day, five_hour, seven_day_opus, seven_day_sonnet).
+    default: seven_day
+  on-threshold:
+    description: What to do once per window when the threshold is crossed. issue, webhook or none.
+    default: issue
+  issue-title:
+    description: Issue title. Placeholders {percent}, {threshold}, {window}, {resets_at}.
+    default: 'Claude usage at {percent}% ({window})'
+  issue-body:
+    description: Issue body. Same placeholders.
+    default: 'The {window} window of your Claude plan reached {percent}% (threshold {threshold}%). It resets at {resets_at}.'
+  issue-labels:
+    description: Comma-separated labels for the issue (they must already exist).
+    default: ''
+  webhook-url:
+    description: URL to POST to when on-threshold is webhook (for example a Claude Code routine fire URL).
+    default: ''
+  webhook-token:
+    description: Optional bearer token for the webhook. Store it as a secret.
+    default: ''
+  webhook-body:
+    description: JSON body for the webhook. Placeholders {title}, {percent}, {threshold}, {window}, {resets_at}.
+    default: '{"text": "{title}"}'
+  test-delivery:
+    description: If true, skip the reading and deliver a test right away (to check issue or webhook wiring).
+    default: 'false'
+  test-title:
+    description: Title used for a test delivery.
+    default: 'TEST: Usage Limit Watch delivery'
+  hide-numbers:
+    description: Keep percentages out of the log (recommended for public repositories).
+    default: 'true'
+  hot-zone:
+    description: Points below the threshold where the run rechecks instead of waiting for the next schedule.
+    default: '5'
+  rechecks:
+    description: How many rechecks inside the hot zone.
+    default: '5'
+  recheck-interval-seconds:
+    description: Seconds between rechecks.
+    default: '300'
+  probe-model:
+    description: Model for the one-word probe. The cheapest is best.
+    default: haiku
+  claude-code-version:
+    description: Claude Code version to install (npm tag or version).
+    default: latest
+  github-token:
+    description: Token used to open the issue.
+    default: ${{ github.token }}
+
+outputs:
+  percent:
+    description: Percent used in the window (0-100).
+    value: ${{ steps.read.outputs.percent }}
+  resets-at:
+    description: Unix time when the window resets.
+    value: ${{ steps.read.outputs.resets-at }}
+  crossed:
+    description: true if the threshold was reached in this run.
+    value: ${{ steps.read.outputs.crossed }}
+  delivered:
+    description: true if this run delivered the alert (issue, webhook or none).
+    value: ${{ steps.deliver.outputs.delivered }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Claude Code
+      if: inputs.test-delivery != 'true'
+      shell: bash
+      env:
+        CC_VERSION: ${{ inputs.claude-code-version }}
+      run: npm install -g "@anthropic-ai/claude-code@${CC_VERSION}" --silent --no-audit --no-fund
+
+    - name: Read usage
+      id: read
+      if: inputs.test-delivery != 'true'
+      shell: bash
+      env:
+        INPUT_CLAUDE_CODE_OAUTH_TOKEN: ${{ inputs.claude-code-oauth-token }}
+        INPUT_THRESHOLD: ${{ inputs.threshold }}
+        INPUT_WINDOW: ${{ inputs.window }}
+        INPUT_HIDE_NUMBERS: ${{ inputs.hide-numbers }}
+        INPUT_HOT_ZONE: ${{ inputs.hot-zone }}
+        INPUT_RECHECKS: ${{ inputs.rechecks }}
+        INPUT_RECHECK_INTERVAL_SECONDS: ${{ inputs.recheck-interval-seconds }}
+        INPUT_PROBE_MODEL: ${{ inputs.probe-model }}
+      run: python3 "$GITHUB_ACTION_PATH/watch.py" read
+
+    # Once per window: a cache entry keyed by the window's reset time marks "already delivered".
+    - name: Check if already delivered for this window
+      id: seen
+      if: steps.read.outputs.crossed == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/usage-limit-watch
+        key: usage-limit-watch-${{ inputs.window }}-${{ steps.read.outputs.resets-at }}
+
+    - name: Deliver
+      id: deliver
+      if: inputs.test-delivery == 'true' || (steps.read.outputs.crossed == 'true' && steps.seen.outputs.cache-hit != 'true')
+      shell: bash
+      env:
+        PERCENT: ${{ steps.read.outputs.percent }}
+        RESETS_AT: ${{ steps.read.outputs.resets-at }}
+        INPUT_TEST_DELIVERY: ${{ inputs.test-delivery }}
+        INPUT_TEST_TITLE: ${{ inputs.test-title }}
+        INPUT_THRESHOLD: ${{ inputs.threshold }}
+        INPUT_WINDOW: ${{ inputs.window }}
+        INPUT_ON_THRESHOLD: ${{ inputs.on-threshold }}
+        INPUT_ISSUE_TITLE: ${{ inputs.issue-title }}
+        INPUT_ISSUE_BODY: ${{ inputs.issue-body }}
+        INPUT_ISSUE_LABELS: ${{ inputs.issue-labels }}
+        INPUT_WEBHOOK_URL: ${{ inputs.webhook-url }}
+        INPUT_WEBHOOK_TOKEN: ${{ inputs.webhook-token }}
+        INPUT_WEBHOOK_BODY: ${{ inputs.webhook-body }}
+        INPUT_GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: python3 "$GITHUB_ACTION_PATH/watch.py" deliver
+
+    - name: Remember the delivery
+      if: steps.deliver.outputs.delivered == 'true' && inputs.test-delivery != 'true'
+      shell: bash
+      run: mkdir -p "$RUNNER_TEMP/usage-limit-watch" && date -u > "$RUNNER_TEMP/usage-limit-watch/delivered"
+
+    - name: Save delivery marker
+      if: steps.deliver.outputs.delivered == 'true' && inputs.test-delivery != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/usage-limit-watch
+        key: usage-limit-watch-${{ inputs.window }}-${{ steps.read.outputs.resets-at }}
